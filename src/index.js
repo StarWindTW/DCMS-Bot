@@ -109,15 +109,19 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 // 處理發送消息到論壇的功能
-async function sendForumMessage(channelId, title, content, embed = null) {
+async function sendForumMessage(channelId, title, content, embed = null, files = []) {
   try {
     const channel = await client.channels.fetch(channelId);
     
     const messagePayload = {};
-    if (content && !embed) {
+    if (content) {
       messagePayload.content = content;
-    } else if (embed) {
+    }
+    if (embed) {
       messagePayload.embeds = [embed];
+    }
+    if (files && files.length > 0) {
+      messagePayload.files = files;
     }
     
     let threadId;
@@ -148,7 +152,7 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization'],
   credentials: true
 }));
-app.use(express.json());
+app.use(express.json({ limit: '10mb' })); // Increase limit for images
 
 // 驗證 Discord access token
 async function verifyDiscordToken(token) {
@@ -330,7 +334,7 @@ app.post('/api/send-forum-message', async (req, res) => {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
-    const { channelId, title, content, embed } = req.body;
+    const { channelId, title, content, embed, image } = req.body;
     
     if (!channelId || !title || (!content && !embed)) {
       return res.status(400).json({ error: 'Missing required fields' });
@@ -345,7 +349,26 @@ app.post('/api/send-forum-message', async (req, res) => {
       return res.status(403).json({ error: 'No access to this channel' });
     }
 
-    const result = await sendForumMessage(channelId, title, content, embed);
+    const files = [];
+    if (image) {
+      try {
+        // image is base64 string: "data:image/png;base64,..."
+        const matches = image.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+        if (matches && matches.length === 3) {
+          const buffer = Buffer.from(matches[2], 'base64');
+          files.push({ attachment: buffer, name: 'chart.png' });
+          
+          // If embed exists, add the image to it
+          if (embed) {
+              embed.image = { url: 'attachment://chart.png' };
+          }
+        }
+      } catch (e) {
+        console.error('Error processing image:', e);
+      }
+    }
+
+    const result = await sendForumMessage(channelId, title, content, embed, files);
     
     if (result.success) {
       res.json({ status: 'success', threadId: result.threadId });
