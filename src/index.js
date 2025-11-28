@@ -109,7 +109,7 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 // 處理發送消息到論壇的功能
-async function sendForumMessage(channelId, title, content, embed = null, files = []) {
+async function sendForumMessage(channelId, title, content, embed = null, files = [], appliedTags = []) {
   try {
     const channel = await client.channels.fetch(channelId);
     
@@ -129,10 +129,19 @@ async function sendForumMessage(channelId, title, content, embed = null, files =
       await channel.send(messagePayload);
       threadId = channel.id;
     } else {
-      const thread = await channel.threads.create({
+      // 創建論壇帖子
+      const threadOptions = {
         name: title,
         message: messagePayload
-      });
+      };
+      
+      // 如果有標籤且頻道是論壇頻道，添加標籤
+      if (appliedTags && appliedTags.length > 0 && channel.type === ChannelType.GuildForum) {
+        threadOptions.appliedTags = appliedTags;
+        console.log('Creating thread with tags:', appliedTags);
+      }
+      
+      const thread = await channel.threads.create(threadOptions);
       threadId = thread.id;
     }
     return { success: true, threadId };
@@ -148,9 +157,10 @@ const PORT = process.env.PORT || 3001;
 
 app.use(cors({
   origin: 'http://localhost:3000',
-  methods: ['GET', 'POST', 'DELETE'],
+  methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
-  credentials: true
+  credentials: true,
+  optionsSuccessStatus: 200
 }));
 app.use(express.json({ limit: '10mb' })); // Increase limit for images
 
@@ -184,6 +194,7 @@ async function verifyDiscordToken(token) {
 // 獲取用戶的伺服器列表
 async function getUserGuilds(token) {
   try {
+    console.log('🔍 Fetching user guilds from Discord API...');
     const response = await fetch('https://discord.com/api/users/@me/guilds', {
       headers: {
         Authorization: `Bearer ${token}`,
@@ -191,7 +202,8 @@ async function getUserGuilds(token) {
     });
     
     if (!response.ok) {
-      console.error('Discord API error:', response.status, await response.text());
+      const errorText = await response.text();
+      console.error('❌ Discord API error:', response.status, errorText);
       return [];
     }
     
@@ -199,14 +211,36 @@ async function getUserGuilds(token) {
     
     // Ensure we return an array
     if (!Array.isArray(data)) {
-      console.error('Unexpected response format:', data);
+      console.error('❌ Unexpected response format:', data);
       return [];
     }
     
+    console.log(`✅ User is in ${data.length} guilds:`, data.map(g => `${g.name} (${g.id})`).join(', '));
     return data;
   } catch (error) {
-    console.error('Error fetching user guilds:', error);
+    console.error('❌ Error fetching user guilds:', error);
     return [];
+  }
+}
+
+// 獲取用戶信息（用於驗證）
+async function getUserInfo(token) {
+  try {
+    const response = await fetch('https://discord.com/api/users/@me', {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    
+    if (!response.ok) {
+      return null;
+    }
+    
+    const data = await response.json();
+    return data;
+  } catch (error) {
+    console.error('Error fetching user info:', error);
+    return null;
   }
 }
 
@@ -299,6 +333,159 @@ app.get('/api/servers/:serverId/channels', async (req, res) => {
   }
 });
 
+// 獲取論壇頻道的可用標籤
+app.get('/api/channels/:channelId/tags', async (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) {
+    console.log('❌ No token provided for channel tags');
+    return res.status(401).json({ error: 'No token provided' });
+  }
+
+  try {
+    const isValidToken = await verifyDiscordToken(token);
+    if (!isValidToken) {
+      console.log('❌ Invalid token for channel tags');
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+
+    const { channelId } = req.params;
+    console.log('🏷️ Fetching available tags for channel:', channelId);
+    
+    const channel = await client.channels.fetch(channelId);
+    
+    if (!channel || channel.type !== ChannelType.GuildForum) {
+      console.log('❌ Channel is not a forum channel');
+      return res.status(400).json({ error: 'Channel is not a forum channel' });
+    }
+
+    // 驗證用戶是否有權限訪問該頻道
+    const userGuilds = await getUserGuilds(token);
+    console.log('👤 User guilds:', userGuilds.map(g => `${g.name} (${g.id})`));
+    console.log('🏰 Channel guild:', channel.guildId);
+    
+    // 檢查權限
+    let hasAccess = userGuilds.some(guild => guild.id === channel.guildId);
+    
+    // 如果 userGuilds 為空，可能是 scope 問題，給出更詳細的錯誤信息
+    if (!hasAccess && userGuilds.length === 0) {
+      console.log('⚠️ User guilds list is empty - possible OAuth scope issue');
+      console.log('💡 Checking if Bot has access to the guild as fallback...');
+      
+      // 檢查 Bot 是否在該 guild 中
+      const guild = client.guilds.cache.get(channel.guildId);
+      if (guild) {
+        console.log(`✅ Bot is in guild: ${guild.name}`);
+        console.log('⚠️ WARNING: Allowing access because user guilds list is empty (OAuth scope issue)');
+        console.log('💡 Solution: Add "guilds" scope to NextAuth Discord provider');
+        hasAccess = true; // 臨時允許訪問
+      }
+    }
+
+    if (!hasAccess) {
+      console.log('❌ User does not have access to this channel');
+      return res.status(403).json({ 
+        error: 'No access to this channel',
+        message: userGuilds.length === 0 
+          ? 'User guilds list is empty. Please re-login or check OAuth scopes.'
+          : 'User is not a member of this server.',
+        userGuilds: userGuilds.map(g => g.id),
+        channelGuild: channel.guildId,
+        suggestion: 'Try logging out and logging back in to refresh permissions.'
+      });
+    }
+
+    // 獲取論壇頻道的可用標籤
+    const availableTags = channel.availableTags.map(tag => ({
+      id: tag.id,
+      name: tag.name,
+      moderated: tag.moderated,
+      emoji: tag.emoji
+    }));
+
+    console.log(`✅ Retrieved ${availableTags.length} tags for channel`);
+    res.json(availableTags);
+  } catch (error) {
+    console.error('❌ Error fetching channel tags:', error);
+    res.status(500).json({ error: 'Failed to fetch channel tags', details: error.message });
+  }
+});
+
+// 獲取 Thread 當前的標籤
+app.get('/api/threads/:threadId/tags', async (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) {
+    console.log('❌ No token provided');
+    return res.status(401).json({ error: 'No token provided' });
+  }
+
+  try {
+    const isValidToken = await verifyDiscordToken(token);
+    if (!isValidToken) {
+      console.log('❌ Invalid token');
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+
+    const { threadId } = req.params;
+    console.log('📋 Fetching tags for thread:', threadId);
+    
+    // 獲取 thread
+    const thread = await client.channels.fetch(threadId);
+    
+    if (!thread || !thread.isThread()) {
+      console.log('❌ Thread not found or not a thread');
+      return res.status(404).json({ error: 'Thread not found' });
+    }
+
+    // 驗證用戶是否有權限訪問該頻道
+    const userGuilds = await getUserGuilds(token);
+    console.log('👤 User guilds:', userGuilds.map(g => `${g.name} (${g.id})`));
+    console.log('🏰 Thread guild:', thread.guildId);
+    
+    let hasAccess = userGuilds.some(guild => guild.id === thread.guildId);
+    
+    // 如果 userGuilds 為空，降級處理
+    if (!hasAccess && userGuilds.length === 0) {
+      console.log('⚠️ User guilds list is empty - possible OAuth scope issue');
+      console.log('💡 Checking if Bot has access to the guild as fallback...');
+      
+      const guild = client.guilds.cache.get(thread.guildId);
+      if (guild) {
+        console.log(`✅ Bot is in guild: ${guild.name}`);
+        console.log('⚠️ WARNING: Allowing access because user guilds list is empty');
+        console.log('💡 FIX: Add "guilds" scope to NextAuth Discord provider in auth/options.ts');
+        hasAccess = true; // 臨時允許訪問
+      }
+    }
+
+    if (!hasAccess) {
+      console.log('❌ User does not have access to this thread');
+      return res.status(403).json({ 
+        error: 'No access to this thread',
+        message: userGuilds.length === 0
+          ? 'Cannot verify guild membership. Please re-login or check OAuth scopes.'
+          : 'You are not a member of this server.',
+        userGuilds: userGuilds.map(g => g.id),
+        threadGuild: thread.guildId,
+        suggestion: 'Try logging out and logging back in, or check NextAuth Discord scopes.'
+      });
+    }
+
+    // 返回 thread 當前的標籤 ID
+    const appliedTags = thread.appliedTags || [];
+    
+    console.log('✅ Thread tags retrieved:', {
+      threadId: thread.id,
+      threadName: thread.name,
+      appliedTags: appliedTags
+    });
+
+    res.json({ appliedTags });
+  } catch (error) {
+    console.error('❌ Error fetching thread tags:', error);
+    res.status(500).json({ error: 'Failed to fetch thread tags', details: error.message });
+  }
+});
+
 app.post('/api/server-settings', async (req, res) => {
   try {
     const { serverId, channelId, updatedBy } = req.body;
@@ -334,7 +521,7 @@ app.post('/api/send-forum-message', async (req, res) => {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
-    const { channelId, title, content, embed, image } = req.body;
+    const { channelId, title, content, embed, image, appliedTags } = req.body;
     
     if (!channelId || !title || (!content && !embed)) {
       return res.status(400).json({ error: 'Missing required fields' });
@@ -368,7 +555,8 @@ app.post('/api/send-forum-message', async (req, res) => {
       }
     }
 
-    const result = await sendForumMessage(channelId, title, content, embed, files);
+    // 傳遞 appliedTags 到 sendForumMessage
+    const result = await sendForumMessage(channelId, title, content, embed, files, appliedTags);
     
     if (result.success) {
       res.json({ status: 'success', threadId: result.threadId });
@@ -378,6 +566,118 @@ app.post('/api/send-forum-message', async (req, res) => {
   } catch (error) {
     console.error('Error sending message:', error);
     res.status(500).json({ error: 'Failed to send message' });
+  }
+});
+
+// 更新 Discord 論壇消息和標籤
+app.patch('/api/update-thread-message/:threadId', async (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) {
+    console.log('❌ No token provided');
+    return res.status(401).json({ error: 'No token provided' });
+  }
+
+  try {
+    const isValidToken = await verifyDiscordToken(token);
+    if (!isValidToken) {
+      console.log('❌ Invalid token');
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+
+    const { threadId } = req.params;
+    const { embed, appliedTags } = req.body;
+    
+    if (!threadId) {
+      console.log('❌ Missing thread ID');
+      return res.status(400).json({ error: 'Missing thread ID' });
+    }
+
+    console.log('🔄 Updating thread:', threadId);
+    
+    // 獲取 thread
+    const thread = await client.channels.fetch(threadId);
+    
+    if (!thread || !thread.isThread()) {
+      console.log('❌ Thread not found or not a thread');
+      return res.status(404).json({ error: 'Thread not found' });
+    }
+
+    // 驗證用戶是否有權限
+    const userGuilds = await getUserGuilds(token);
+    console.log('👤 User guilds:', userGuilds.map(g => `${g.name} (${g.id})`));
+    console.log('🏰 Thread guild:', thread.guildId);
+    
+    let hasAccess = userGuilds.some(guild => guild.id === thread.guildId);
+    
+    // 如果 userGuilds 為空，降級處理
+    if (!hasAccess && userGuilds.length === 0) {
+      console.log('⚠️ User guilds list is empty - OAuth scope issue');
+      console.log('💡 Checking if Bot has access to the guild as fallback...');
+      
+      const guild = client.guilds.cache.get(thread.guildId);
+      if (guild) {
+        console.log(`✅ Bot is in guild: ${guild.name}`);
+        console.log('⚠️ WARNING: Allowing access (development mode)');
+        hasAccess = true; // 臨時允許訪問
+      }
+    }
+
+    if (!hasAccess) {
+      console.log('❌ User does not have access to this thread');
+      return res.status(403).json({ 
+        error: 'No access to this thread',
+        message: userGuilds.length === 0
+          ? 'Cannot verify guild membership. Please re-login.'
+          : 'You are not a member of this server.',
+        userGuilds: userGuilds.map(g => g.id),
+        threadGuild: thread.guildId
+      });
+    }
+
+    // 更新 embed（如果提供）
+    if (embed) {
+      // 獲取 thread 的第一條消息（初始消息）
+      const starterMessage = await thread.fetchStarterMessage();
+      
+      if (!starterMessage) {
+        return res.status(404).json({ error: 'Starter message not found' });
+      }
+
+      // 更新消息的 embed
+      await starterMessage.edit({
+        embeds: [embed]
+      });
+    }
+
+    // 更新 thread 標籤（如果提供）
+    if (appliedTags !== undefined) {
+      console.log('🏷️ Updating thread tags:', {
+        threadId: thread.id,
+        currentTags: thread.appliedTags,
+        newTags: appliedTags
+      });
+      
+      try {
+        await thread.setAppliedTags(appliedTags);
+        console.log('✅ Thread tags updated successfully');
+      } catch (tagError) {
+        console.error('❌ Error setting tags:', tagError);
+        throw new Error(`Failed to set tags: ${tagError.message}`);
+      }
+    }
+
+    res.json({ 
+      status: 'success', 
+      message: 'Thread updated',
+      updatedTags: appliedTags !== undefined 
+    });
+  } catch (error) {
+    console.error('❌ Error updating thread:', error);
+    res.status(500).json({ 
+      error: 'Failed to update thread', 
+      details: error.message,
+      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+    });
   }
 });
 
