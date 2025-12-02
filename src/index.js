@@ -74,7 +74,7 @@ client.on('interactionCreate', async (interaction) => {
 
     try {
       // 調用前端 API 保存到 Supabase
-      const response = await fetch(`http://localhost:3000/api/server-settings`, {
+      const response = await fetch(`${process.env.WEBSITE_URL}/api/server-settings`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -101,7 +101,7 @@ client.on('interactionCreate', async (interaction) => {
     } catch (error) {
       console.error('❌ 設定頻道錯誤:', error);
       await interaction.reply({
-        content: '❌ 設定失敗，請確認網頁後台是否正在運行 (localhost:3000)',
+        content: `❌ 設定失敗，請確認網頁後台是否正在運行 (${process.env.WEBSITE_URL})`,
         ephemeral: true,
       });
     }
@@ -156,7 +156,7 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 
 app.use(cors({
-  origin: 'http://localhost:3000',
+  origin: process.env.WEBSITE_URL,
   methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
   credentials: true,
